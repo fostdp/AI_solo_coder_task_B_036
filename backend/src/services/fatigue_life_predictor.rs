@@ -18,6 +18,11 @@ pub struct FatigueConfig {
     pub temperature_correction_factor: f64,
     pub rainflow_cycle_count_window_hours: i64,
     pub damage_history_days: i64,
+    pub max_data_gap_seconds: i64,
+    pub outlier_sigma_threshold: f64,
+    pub max_strain_value: f64,
+    pub min_strain_value: f64,
+    pub max_interpolation_gap_seconds: i64,
 }
 
 impl Default for FatigueConfig {
@@ -30,6 +35,11 @@ impl Default for FatigueConfig {
             temperature_correction_factor: 0.005,
             rainflow_cycle_count_window_hours: 24,
             damage_history_days: 30,
+            max_data_gap_seconds: 300,
+            outlier_sigma_threshold: 3.0,
+            max_strain_value: 2000.0,
+            min_strain_value: -2000.0,
+            max_interpolation_gap_seconds: 3600,
         }
     }
 }
@@ -47,6 +57,22 @@ struct CumulativeDamageRecord {
     pub last_updated: DateTime<Utc>,
     pub cycles_counted: u64,
     pub history: Vec<DamagePoint>,
+    pub last_strain_value: f64,
+    pub last_timestamp: Option<DateTime<Utc>>,
+    pub data_gap_count: u64,
+    pub outlier_count: u64,
+    pub interpolated_count: u64,
+}
+
+#[derive(Clone, Debug)]
+struct DataQualityReport {
+    pub total_points: usize,
+    pub valid_points: usize,
+    pub outlier_removed: usize,
+    pub gaps_detected: usize,
+    pub interpolated_points: usize,
+    pub max_gap_seconds: i64,
+    pub avg_sampling_interval_seconds: f64,
 }
 
 impl FatigueLifePredictor {
@@ -120,6 +146,165 @@ impl FatigueLifePredictor {
             - self.sn_curve.b_coefficient * log_stress;
 
         10.0_f64.powf(log_cycles)
+    }
+
+    fn detect_outliers(&self, data: &[StrainData]) -> (Vec<StrainData>, Vec<usize>) {
+        if data.len() < 3 {
+            return (data.to_vec(), Vec::new());
+        }
+
+        let strain_values: Vec<f64> = data.iter().map(|s| s.strain_value).collect();
+        let mean = strain_values.iter().sum::<f64>() / strain_values.len() as f64;
+        let variance = strain_values.iter()
+            .map(|v| (v - mean).powi(2))
+            .sum::<f64>() / strain_values.len() as f64;
+        let std_dev = variance.sqrt();
+
+        let mut cleaned = Vec::new();
+        let mut removed_indices = Vec::new();
+        let threshold = self.config.outlier_sigma_threshold * std_dev;
+
+        for (i, item) in data.iter().enumerate() {
+            let is_range_valid = item.strain_value >= self.config.min_strain_value
+                && item.strain_value <= self.config.max_strain_value;
+            let is_statistical_valid = (item.strain_value - mean).abs() <= threshold
+                || std_dev < 1e-9;
+
+            if is_range_valid && is_statistical_valid {
+                cleaned.push(item.clone());
+            } else {
+                removed_indices.push(i);
+            }
+        }
+
+        (cleaned, removed_indices)
+    }
+
+    fn detect_data_gaps(&self, data: &[StrainData]) -> (Vec<(usize, i64)>, i64, f64) {
+        if data.len() < 2 {
+            return (Vec::new(), 0, 0.0);
+        }
+
+        let mut gaps = Vec::new();
+        let mut max_gap = 0i64;
+        let mut total_interval = 0i64;
+
+        for i in 1..data.len() {
+            let interval = (data[i].timestamp - data[i - 1].timestamp).num_seconds();
+            total_interval += interval;
+
+            if interval > self.config.max_data_gap_seconds {
+                gaps.push((i, interval));
+                if interval > max_gap {
+                    max_gap = interval;
+                }
+            }
+        }
+
+        let avg_interval = if data.len() > 1 {
+            total_interval as f64 / (data.len() - 1) as f64
+        } else {
+            0.0
+        };
+
+        (gaps, max_gap, avg_interval)
+    }
+
+    fn interpolate_missing_data(
+        &self,
+        data: &[StrainData],
+        gaps: &[(usize, i64)],
+    ) -> (Vec<StrainData>, usize) {
+        if data.is_empty() || gaps.is_empty() {
+            return (data.to_vec(), 0);
+        }
+
+        let mut result = Vec::new();
+        let mut interpolated_count = 0;
+        let gap_set: std::collections::HashSet<usize> = gaps.iter().map(|(idx, _)| *idx).collect();
+
+        for i in 0..data.len() {
+            result.push(data[i].clone());
+
+            if gap_set.contains(&i) && i < data.len() - 1 {
+                let gap_info = gaps.iter().find(|(idx, _)| *idx == i).unwrap();
+                let gap_seconds = gap_info.1;
+
+                if gap_seconds <= self.config.max_interpolation_gap_seconds {
+                    let start_val = data[i].strain_value;
+                    let end_val = data[i + 1].strain_value;
+                    let start_temp = data[i].temperature;
+                    let end_temp = data[i + 1].temperature;
+                    let start_time = data[i].timestamp;
+                    let end_time = data[i + 1].timestamp;
+
+                    let num_points = ((gap_seconds as f64 / self.config.max_data_gap_seconds as f64).ceil() as usize).min(10);
+
+                    for j in 1..num_points {
+                        let ratio = j as f64 / num_points as f64;
+                        let interpolated_strain = start_val + (end_val - start_val) * ratio;
+                        let interpolated_temp = start_temp + (end_temp - start_temp) * ratio;
+                        let interpolated_time = start_time + Duration::seconds(
+                            (gap_seconds as f64 * ratio) as i64
+                        );
+
+                        result.push(StrainData {
+                            turbine_id: data[i].turbine_id.clone(),
+                            blade_id: data[i].blade_id.clone(),
+                            sensor_id: data[i].sensor_id.clone(),
+                            section: data[i].section.clone(),
+                            strain_value: interpolated_strain,
+                            temperature: interpolated_temp,
+                            timestamp: interpolated_time,
+                            wind_speed: data[i].wind_speed,
+                            rotor_speed: data[i].rotor_speed,
+                            pitch_angle: data[i].pitch_angle,
+                            power_output: data[i].power_output,
+                        });
+                        interpolated_count += 1;
+                    }
+                }
+            }
+        }
+
+        (result, interpolated_count)
+    }
+
+    fn preprocess_strain_data(
+        &self,
+        data: &[StrainData],
+        cache_key: &str,
+    ) -> (Vec<StrainData>, DataQualityReport) {
+        let (cleaned, removed) = self.detect_outliers(data);
+        let (gaps, max_gap, avg_interval) = self.detect_data_gaps(&cleaned);
+        let (interpolated, interpolated_count) = self.interpolate_missing_data(&cleaned, &gaps);
+
+        {
+            let mut cache = self.cumulative_damage_cache.lock();
+            if let Some(record) = cache.get_mut(cache_key) {
+                record.outlier_count += removed.len() as u64;
+                record.data_gap_count += gaps.len() as u64;
+                record.interpolated_count += interpolated_count as u64;
+            }
+        }
+
+        let report = DataQualityReport {
+            total_points: data.len(),
+            valid_points: cleaned.len(),
+            outlier_removed: removed.len(),
+            gaps_detected: gaps.len(),
+            interpolated_points: interpolated_count,
+            max_gap_seconds: max_gap,
+            avg_sampling_interval_seconds: avg_interval,
+        };
+
+        if report.outlier_removed > 0 || report.gaps_detected > 0 {
+            debug!("应变数据预处理 - 总点数: {}, 有效: {}, 异常值: {}, 数据缺口: {}, 插补点: {}",
+                report.total_points, report.valid_points, report.outlier_removed,
+                report.gaps_detected, report.interpolated_points);
+        }
+
+        (interpolated, report)
     }
 
     pub fn rainflow_counting(
@@ -209,13 +394,20 @@ impl FatigueLifePredictor {
             return self.generate_simulated_prediction(turbine_id, blade_id, section);
         }
 
-        let strain_values: Vec<f64> = strain_data.iter()
+        let (processed_data, quality_report) = self.preprocess_strain_data(&strain_data, &cache_key);
+
+        if processed_data.is_empty() {
+            warn!("预处理后无有效应变数据，使用模拟数据: {}", cache_key);
+            return self.generate_simulated_prediction(turbine_id, blade_id, section);
+        }
+
+        let strain_values: Vec<f64> = processed_data.iter()
             .map(|s| s.strain_value)
             .collect();
 
-        let avg_temperature = strain_data.iter()
+        let avg_temperature = processed_data.iter()
             .map(|s| s.temperature)
-            .sum::<f64>() / strain_data.len() as f64;
+            .sum::<f64>() / processed_data.len() as f64;
 
         let (strain_amplitudes, cycle_counts) = self.rainflow_counting(&strain_values);
 
@@ -234,6 +426,11 @@ impl FatigueLifePredictor {
             last_updated: end_time,
             cycles_counted: 0,
             history: Vec::new(),
+            last_strain_value: 0.0,
+            last_timestamp: None,
+            data_gap_count: 0,
+            outlier_count: 0,
+            interpolated_count: 0,
         });
 
         let hours_since_update = (end_time - record.last_updated).num_seconds() as f64 / 3600.0;
@@ -243,8 +440,45 @@ impl FatigueLifePredictor {
             0.0
         };
 
+        let mut adjusted_incremental_damage = incremental_damage;
+        let has_data_quality_issue = quality_report.outlier_removed > 0 
+            || quality_report.gaps_detected > 0
+            || quality_report.max_gap_seconds > self.config.max_data_gap_seconds * 2;
+
+        if has_data_quality_issue && !record.history.is_empty() {
+            let expected_hours = self.config.rainflow_cycle_count_window_hours as f64;
+            let avg_history_rate = if record.history.len() >= 2 {
+                let first = record.history.first().unwrap();
+                let last = record.history.last().unwrap();
+                let history_hours = (last.timestamp - first.timestamp).num_seconds() as f64 / 3600.0;
+                if history_hours > 0.0 {
+                    (last.cumulative_damage - first.cumulative_damage) / history_hours
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            if avg_history_rate > 0.0 {
+                let expected_damage = avg_history_rate * expected_hours;
+                let max_allowed_damage = expected_damage * 2.0;
+
+                if incremental_damage > max_allowed_damage {
+                    warn!("检测到D值跳跃风险 - 增量损伤: {:.6}, 预期: {:.6}, 限制为: {:.6}",
+                        incremental_damage, expected_damage, max_allowed_damage);
+                    adjusted_incremental_damage = max_allowed_damage;
+                }
+            }
+        }
+
+        if has_data_quality_issue && quality_report.max_gap_seconds > self.config.max_interpolation_gap_seconds {
+            warn!("存在无法插补的大数据缺口 ({}秒), 使用保守损伤估计", quality_report.max_gap_seconds);
+            adjusted_incremental_damage = adjusted_incremental_damage * 0.8;
+        }
+
         if record.cumulative_damage < 1.0 {
-            record.cumulative_damage += incremental_damage;
+            record.cumulative_damage += adjusted_incremental_damage;
             record.cumulative_damage = record.cumulative_damage.min(1.0);
         }
 
@@ -498,4 +732,226 @@ pub async fn start_fatigue_life_predictor(
     }
 
     info!("疲劳寿命预测服务已关闭");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_relative_eq;
+    use crate::models::strain::StrainData;
+
+    fn create_test_predictor() -> FatigueLifePredictor {
+        let config = FatigueConfig::default();
+        let influxdb = Arc::new(InfluxDBService::new(Default::default()).unwrap());
+        FatigueLifePredictor::new(config, influxdb)
+    }
+
+    fn create_test_strain_data(
+        count: usize,
+        start_value: f64,
+        step: f64,
+        time_interval_seconds: i64,
+    ) -> Vec<StrainData> {
+        let base_time = Utc::now();
+        (0..count)
+            .map(|i| StrainData {
+                turbine_id: "WT001".to_string(),
+                blade_id: "A".to_string(),
+                sensor_id: "S01".to_string(),
+                section: "root".to_string(),
+                strain_value: start_value + i as f64 * step,
+                temperature: 25.0,
+                timestamp: base_time + Duration::seconds(i as i64 * time_interval_seconds),
+                wind_speed: Some(10.0),
+                rotor_speed: Some(11.0),
+                pitch_angle: Some(3.0),
+                power_output: Some(2.5),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_detect_outliers_normal() {
+        let predictor = create_test_predictor();
+        let data = create_test_strain_data(20, 30.0, 2.0, 1);
+
+        let (cleaned, removed) = predictor.detect_outliers(&data);
+
+        assert_eq!(cleaned.len(), 20);
+        assert_eq!(removed.len(), 0);
+    }
+
+    #[test]
+    fn test_detect_outliers_with_extreme_values() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(20, 30.0, 2.0, 1);
+
+        data[5].strain_value = 5000.0;
+        data[10].strain_value = -3000.0;
+
+        let (cleaned, removed) = predictor.detect_outliers(&data);
+
+        assert!(cleaned.len() < 20);
+        assert!(removed.len() >= 2);
+    }
+
+    #[test]
+    fn test_detect_outliers_statistical() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(50, 30.0, 1.0, 1);
+
+        data[25].strain_value = 200.0;
+
+        let (cleaned, removed) = predictor.detect_outliers(&data);
+
+        assert_eq!(removed.len(), 1);
+        assert!(removed.contains(&25));
+    }
+
+    #[test]
+    fn test_detect_outliers_empty() {
+        let predictor = create_test_predictor();
+        let data: Vec<StrainData> = Vec::new();
+
+        let (cleaned, removed) = predictor.detect_outliers(&data);
+
+        assert!(cleaned.is_empty());
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn test_detect_data_gaps_no_gaps() {
+        let predictor = create_test_predictor();
+        let data = create_test_strain_data(10, 30.0, 2.0, 10);
+
+        let (gaps, max_gap, avg_interval) = predictor.detect_data_gaps(&data);
+
+        assert!(gaps.is_empty());
+        assert_eq!(max_gap, 0);
+        assert_relative_eq!(avg_interval, 10.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn test_detect_data_gaps_with_gap() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(10, 30.0, 2.0, 10);
+
+        data[5].timestamp = data[4].timestamp + Duration::seconds(600);
+
+        let (gaps, max_gap, _) = predictor.detect_data_gaps(&data);
+
+        assert!(!gaps.is_empty());
+        assert_eq!(gaps[0].0, 5);
+        assert!(max_gap >= 600);
+    }
+
+    #[test]
+    fn test_detect_data_gaps_multiple() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(15, 30.0, 2.0, 10);
+
+        data[3].timestamp = data[2].timestamp + Duration::seconds(1000);
+        data[8].timestamp = data[7].timestamp + Duration::seconds(800);
+
+        let (gaps, max_gap, _) = predictor.detect_data_gaps(&data);
+
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(max_gap, 1000);
+    }
+
+    #[test]
+    fn test_interpolate_missing_data_small_gap() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(10, 30.0, 2.0, 60);
+
+        data[5].timestamp = data[4].timestamp + Duration::seconds(600);
+        data[5].strain_value = 100.0;
+
+        let (gaps, _, _) = predictor.detect_data_gaps(&data);
+        let (interpolated, count) = predictor.interpolate_missing_data(&data, &gaps);
+
+        assert!(count > 0);
+        assert!(interpolated.len() > data.len());
+    }
+
+    #[test]
+    fn test_interpolate_missing_data_large_gap() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(10, 30.0, 2.0, 60);
+
+        data[5].timestamp = data[4].timestamp + Duration::seconds(7200);
+
+        let (gaps, _, _) = predictor.detect_data_gaps(&data);
+        let (interpolated, count) = predictor.interpolate_missing_data(&data, &gaps);
+
+        assert_eq!(count, 0);
+        assert_eq!(interpolated.len(), data.len());
+    }
+
+    #[test]
+    fn test_preprocess_strain_data_with_quality_issues() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(30, 30.0, 2.0, 60);
+
+        data[10].strain_value = 9999.0;
+        data[15].timestamp = data[14].timestamp + Duration::seconds(900);
+
+        let cache_key = "WT001:A:root".to_string();
+        let (processed, report) = predictor.preprocess_strain_data(&data, &cache_key);
+
+        assert_eq!(report.total_points, 30);
+        assert_eq!(report.outlier_removed, 1);
+        assert_eq!(report.gaps_detected, 1);
+        assert!(report.interpolated_points > 0);
+        assert_eq!(report.valid_points, 29);
+    }
+
+    #[test]
+    fn test_data_quality_report_fields() {
+        let predictor = create_test_predictor();
+        let data = create_test_strain_data(10, 30.0, 2.0, 10);
+
+        let cache_key = "WT001:A:root".to_string();
+        let (_, report) = predictor.preprocess_strain_data(&data, &cache_key);
+
+        assert_eq!(report.total_points, 10);
+        assert_eq!(report.valid_points, 10);
+        assert_eq!(report.outlier_removed, 0);
+        assert_eq!(report.gaps_detected, 0);
+        assert_eq!(report.interpolated_points, 0);
+        assert_eq!(report.max_gap_seconds, 0);
+        assert_relative_eq!(report.avg_sampling_interval_seconds, 10.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn test_interpolated_values_linearity() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(3, 30.0, 2.0, 600);
+
+        data[2].strain_value = 50.0;
+
+        let (gaps, _, _) = predictor.detect_data_gaps(&data);
+        let (interpolated, _) = predictor.interpolate_missing_data(&data, &gaps);
+
+        if interpolated.len() > 3 {
+            for i in 1..interpolated.len() - 1 {
+                assert!(interpolated[i].strain_value >= 30.0);
+                assert!(interpolated[i].strain_value <= 50.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_outlier_removal_preserves_order() {
+        let predictor = create_test_predictor();
+        let mut data = create_test_strain_data(10, 30.0, 5.0, 10);
+
+        data[3].strain_value = 9999.0;
+
+        let (cleaned, _) = predictor.detect_outliers(&data);
+
+        for i in 1..cleaned.len() {
+            assert!(cleaned[i].timestamp > cleaned[i - 1].timestamp);
+        }
+    }
 }

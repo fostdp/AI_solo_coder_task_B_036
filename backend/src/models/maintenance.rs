@@ -24,6 +24,8 @@ pub struct MaintenancePriority {
     pub estimated_downtime_hours: f64,
     pub estimated_cost: f64,
     pub sail_windows: Vec<SailWindow>,
+    pub parts_availability_score: Option<f64>,
+    pub stale_inventory_parts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

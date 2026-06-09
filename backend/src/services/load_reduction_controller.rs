@@ -26,6 +26,14 @@ pub struct LoadReductionConfig {
     pub blade_number: u32,
     pub fatigue_damage_rate_smoothing_window: u32,
     pub simulation_window_minutes: i64,
+    pub turbulence_intensity_threshold: f64,
+    pub robust_control_gain: f64,
+    pub constraint_softening_weight: f64,
+    pub control_smoothing_factor: f64,
+    pub wind_speed_filter_alpha: f64,
+    pub strain_filter_alpha: f64,
+    pub maximum_constraint_violation_deg: f64,
+    pub maximum_pitch_delta_deg: f64,
 }
 
 impl Default for LoadReductionConfig {
@@ -43,8 +51,35 @@ impl Default for LoadReductionConfig {
             blade_number: 3,
             fatigue_damage_rate_smoothing_window: 10,
             simulation_window_minutes: 60,
+            turbulence_intensity_threshold: 0.18,
+            robust_control_gain: 0.5,
+            constraint_softening_weight: 100.0,
+            control_smoothing_factor: 0.3,
+            wind_speed_filter_alpha: 0.15,
+            strain_filter_alpha: 0.1,
+            maximum_constraint_violation_deg: 2.0,
+            maximum_pitch_delta_deg: 15.0,
         }
     }
+}
+
+#[derive(Clone)]
+struct FilteredSignal {
+    pub wind_speed: f64,
+    pub strain: f64,
+    pub turbulence_intensity: f64,
+    pub wind_speed_variance: f64,
+}
+
+#[derive(Clone)]
+struct RobustMPCState {
+    pub filtered_wind_speed: f64,
+    pub filtered_strain: f64,
+    pub wind_speed_history: Vec<f64>,
+    pub strain_history: Vec<f64>,
+    pub last_pitch_commands: Vec<f64>,
+    pub constraint_violations: u32,
+    pub active_constraint_softening: bool,
 }
 
 pub struct LoadReductionController {
@@ -54,6 +89,7 @@ pub struct LoadReductionController {
     simulation_history: Arc<Mutex<HashMap<String, LoadReductionSimulation>>>,
     mpc_state_cache: Arc<Mutex<HashMap<String, MPCState>>>,
     last_pitch_angles: Arc<Mutex<HashMap<String, [f64; 3]>>>,
+    robust_state_cache: Arc<Mutex<HashMap<String, RobustMPCState>>>,
 }
 
 impl LoadReductionController {
@@ -69,6 +105,7 @@ impl LoadReductionController {
             simulation_history: Arc::new(Mutex::new(HashMap::new())),
             mpc_state_cache: Arc::new(Mutex::new(HashMap::new())),
             last_pitch_angles: Arc::new(Mutex::new(HashMap::new())),
+            robust_state_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -102,14 +139,25 @@ impl LoadReductionController {
             &strain_data,
         );
 
-        let mpc_output = self.compute_mpc_strategy(
+        let (mpc_output, filtered_signal, constraint_softening) = self.compute_robust_mpc_strategy(
             turbine_id,
             blade_id,
             &strain_data,
         );
 
+        let regime = self.detect_turbulence_regime(filtered_signal.turbulence_intensity);
+
+        if filtered_signal.turbulence_intensity > self.config.turbulence_intensity_threshold {
+            warn!("高湍流条件检测 - 湍流强度: {:.2}%, 模式: {}, 约束软化: {}",
+                filtered_signal.turbulence_intensity * 100.0, regime, constraint_softening);
+        }
+
         let control_strategy = ControlStrategy {
-            control_type: "Model Predictive Control (MPC)".to_string(),
+            control_type: if filtered_signal.turbulence_intensity > self.config.turbulence_intensity_threshold {
+                "Robust Model Predictive Control (RMPC)".to_string()
+            } else {
+                "Model Predictive Control (MPC)".to_string()
+            },
             mpc_prediction_horizon: self.config.mpc_prediction_horizon,
             mpc_control_horizon: self.config.mpc_control_horizon,
             blade_pitch_angles: mpc_output.optimal_pitch_angles.to_vec(),
@@ -254,6 +302,285 @@ impl LoadReductionController {
         let moment = stress * section_modulus * (1.0 + position / 20.0 * 0.5);
 
         moment
+    }
+
+    fn filter_input_signals(
+        &self,
+        key: &str,
+        raw_wind_speed: f64,
+        raw_strain: f64,
+        strain_data: &[StrainData],
+    ) -> FilteredSignal {
+        let mut robust_state = self.robust_state_cache.lock();
+        let state = robust_state.entry(key.to_string()).or_insert_with(|| RobustMPCState {
+            filtered_wind_speed: raw_wind_speed,
+            filtered_strain: raw_strain,
+            wind_speed_history: vec![raw_wind_speed],
+            strain_history: vec![raw_strain],
+            last_pitch_commands: Vec::new(),
+            constraint_violations: 0,
+            active_constraint_softening: false,
+        });
+
+        state.filtered_wind_speed = self.config.wind_speed_filter_alpha * raw_wind_speed
+            + (1.0 - self.config.wind_speed_filter_alpha) * state.filtered_wind_speed;
+
+        state.filtered_strain = self.config.strain_filter_alpha * raw_strain
+            + (1.0 - self.config.strain_filter_alpha) * state.filtered_strain;
+
+        state.wind_speed_history.push(raw_wind_speed);
+        state.strain_history.push(raw_strain);
+
+        let max_history = self.config.mpc_prediction_horizon as usize * 2;
+        if state.wind_speed_history.len() > max_history {
+            state.wind_speed_history.drain(0..state.wind_speed_history.len() - max_history);
+        }
+        if state.strain_history.len() > max_history {
+            state.strain_history.drain(0..state.strain_history.len() - max_history);
+        }
+
+        let wind_speed_mean = state.wind_speed_history.iter()
+            .sum::<f64>() / state.wind_speed_history.len() as f64;
+        let wind_speed_variance = state.wind_speed_history.iter()
+            .map(|v| (v - wind_speed_mean).powi(2))
+            .sum::<f64>() / state.wind_speed_history.len() as f64;
+        let turbulence_intensity = if wind_speed_mean > 0.0 {
+            wind_speed_variance.sqrt() / wind_speed_mean
+        } else {
+            0.0
+        };
+
+        FilteredSignal {
+            wind_speed: state.filtered_wind_speed,
+            strain: state.filtered_strain,
+            turbulence_intensity,
+            wind_speed_variance,
+        }
+    }
+
+    fn detect_turbulence_regime(&self, turbulence_intensity: f64) -> &'static str {
+        if turbulence_intensity < 0.1 {
+            "low"
+        } else if turbulence_intensity < self.config.turbulence_intensity_threshold {
+            "medium"
+        } else {
+            "high"
+        }
+    }
+
+    fn apply_robust_control_adjustment(
+        &self,
+        key: &str,
+        pitch_adjustment: f64,
+        turbulence_intensity: f64,
+    ) -> (f64, bool) {
+        let regime = self.detect_turbulence_regime(turbulence_intensity);
+        let mut adjusted = pitch_adjustment;
+        let mut softened = false;
+
+        match regime {
+            "high" => {
+                adjusted *= 1.0 - self.config.robust_control_gain;
+                debug!("高湍流模式 - 控制增益已衰减，调整量: {:.2}° -> {:.2}°",
+                    pitch_adjustment, adjusted);
+            }
+            "medium" => {
+                adjusted *= 1.0 - self.config.robust_control_gain * 0.5;
+            }
+            _ => {}
+        }
+
+        if turbulence_intensity > self.config.turbulence_intensity_threshold * 1.5 {
+            softened = true;
+            let mut robust_state = self.robust_state_cache.lock();
+            if let Some(state) = robust_state.get_mut(key) {
+                state.active_constraint_softening = true;
+                state.constraint_violations = state.constraint_violations.saturating_add(1);
+            }
+            warn!("极端湍流条件 - 约束软化已激活");
+        }
+
+        (adjusted, softened)
+    }
+
+    fn apply_constraint_softening(
+        &self,
+        pitch_angle: f64,
+        last_pitch: f64,
+        constraint_softening: bool,
+    ) -> (f64, f64) {
+        let mut effective_min = self.config.min_pitch_angle_deg;
+        let mut effective_max = self.config.max_pitch_angle_deg;
+
+        if constraint_softening {
+            effective_min -= self.config.maximum_constraint_violation_deg;
+            effective_max += self.config.maximum_constraint_violation_deg;
+        }
+
+        let mut delta = pitch_angle - last_pitch;
+        let max_delta = if constraint_softening {
+            self.config.maximum_pitch_delta_deg
+        } else {
+            self.config.max_pitch_rate_deg_per_sec * 2.0
+        };
+
+        delta = delta.max(-max_delta).min(max_delta);
+        let final_pitch = (last_pitch + delta).max(effective_min).min(effective_max);
+
+        let violation = if final_pitch < self.config.min_pitch_angle_deg {
+            self.config.min_pitch_angle_deg - final_pitch
+        } else if final_pitch > self.config.max_pitch_angle_deg {
+            final_pitch - self.config.max_pitch_angle_deg
+        } else {
+            0.0
+        };
+
+        (final_pitch, violation)
+    }
+
+    fn apply_control_smoothing(
+        &self,
+        key: &str,
+        new_pitch: f64,
+        blade_index: usize,
+    ) -> f64 {
+        let mut robust_state = self.robust_state_cache.lock();
+        if let Some(state) = robust_state.get_mut(key) {
+            if state.last_pitch_commands.len() < 3 {
+                state.last_pitch_commands.push(new_pitch);
+                return new_pitch;
+            }
+
+            let last_pitch = state.last_pitch_commands[blade_index.min(state.last_pitch_commands.len() - 1)];
+            let smoothed = self.config.control_smoothing_factor * new_pitch
+                + (1.0 - self.config.control_smoothing_factor) * last_pitch;
+
+            if blade_index < state.last_pitch_commands.len() {
+                state.last_pitch_commands[blade_index] = smoothed;
+            }
+
+            smoothed
+        } else {
+            new_pitch
+        }
+    }
+
+    fn compute_robust_mpc_strategy(
+        &self,
+        turbine_id: &str,
+        blade_id: &str,
+        strain_data: &[StrainData],
+    ) -> (MPCOutput, FilteredSignal, bool) {
+        let key = format!("{}:{}", turbine_id, blade_id);
+
+        let raw_wind_speed = strain_data.iter()
+            .filter_map(|s| s.wind_speed)
+            .next()
+            .unwrap_or(8.0 + rand::random::<f64>() * 4.0);
+
+        let raw_strain = strain_data.iter()
+            .map(|s| s.strain_value)
+            .sum::<f64>() / strain_data.len().max(1) as f64;
+
+        let filtered = self.filter_input_signals(&key, raw_wind_speed, raw_strain, strain_data);
+
+        let regime = self.detect_turbulence_regime(filtered.turbulence_intensity);
+
+        let avg_rotor_speed = strain_data.iter()
+            .filter_map(|s| s.rotor_speed)
+            .next()
+            .unwrap_or(10.0 + rand::random::<f64>() * 2.0);
+
+        let last_pitches = *self.last_pitch_angles.lock()
+            .entry(key.clone())
+            .or_insert_with(|| [2.0, 2.0, 2.0]);
+
+        let blade_index = match blade_id {
+            "A" => 0,
+            "B" => 1,
+            "C" => 2,
+            _ => 0,
+        };
+
+        let strain_deviation = (filtered.strain - 35.0) / 35.0;
+        let wind_deviation = (filtered.wind_speed - self.config.wind_speed_rated) / self.config.wind_speed_rated;
+
+        let mut pitch_adjustment = if strain_deviation > 0.0 {
+            strain_deviation * 8.0 + wind_deviation * 3.0
+        } else {
+            strain_deviation * 5.0
+        };
+
+        let (robust_adjustment, constraint_softening) = self.apply_robust_control_adjustment(
+            &key, pitch_adjustment, filtered.turbulence_intensity
+        );
+        pitch_adjustment = robust_adjustment;
+
+        pitch_adjustment = pitch_adjustment.max(-self.config.max_pitch_rate_deg_per_sec)
+            .min(self.config.max_pitch_rate_deg_per_sec);
+
+        let mut optimal_pitches = last_pitches;
+        let raw_new_pitch = (optimal_pitches[blade_index] + pitch_adjustment)
+            .max(self.config.min_pitch_angle_deg)
+            .min(self.config.max_pitch_angle_deg);
+
+        let (final_pitch, constraint_violation) = self.apply_constraint_softening(
+            raw_new_pitch, last_pitches[blade_index], constraint_softening
+        );
+
+        let smoothed_pitch = self.apply_control_smoothing(&key, final_pitch, blade_index);
+        optimal_pitches[blade_index] = smoothed_pitch;
+
+        if constraint_violation > 0.0 {
+            warn!("约束软化 - 变桨角度违反约束 {:.2}°", constraint_violation);
+        }
+
+        let mut constraint_violations = Vec::new();
+        for (i, &pitch) in optimal_pitches.iter().enumerate() {
+            let delta = pitch - last_pitches[i];
+            if delta.abs() > self.config.max_pitch_rate_deg_per_sec {
+                if !constraint_softening {
+                    constraint_violations.push(
+                        format!("Blade {} pitch rate {:.1}°/s exceeds limit {:.1}°/s",
+                            (b'A' + i as u8) as char, delta.abs(), self.config.max_pitch_rate_deg_per_sec)
+                    );
+                }
+            }
+        }
+
+        self.last_pitch_angles.lock().insert(key.clone(), optimal_pitches);
+
+        let predicted_reduction = if filtered.wind_speed > self.config.wind_speed_rated {
+            0.30 + (filtered.wind_speed - self.config.wind_speed_rated) * 0.02
+        } else {
+            0.20 + filtered.wind_speed * 0.01
+        };
+
+        let turbulence_factor = match regime {
+            "high" => 0.85,
+            "medium" => 0.95,
+            _ => 1.0,
+        };
+        let adjusted_predicted_reduction = (predicted_reduction * turbulence_factor).min(0.40);
+
+        let base_moment = self.calculate_bending_moment(filtered.strain, 2.0);
+        let predicted_moments = [
+            base_moment * (1.0 - adjusted_predicted_reduction * 0.9),
+            base_moment * (1.0 - adjusted_predicted_reduction),
+            base_moment * (1.0 - adjusted_predicted_reduction * 1.1),
+        ];
+
+        let output = MPCOutput {
+            optimal_pitch_angles: optimal_pitches,
+            predicted_load_reduction: adjusted_predicted_reduction,
+            predicted_bending_moments: predicted_moments,
+            constraint_violations,
+            prediction_horizon: self.config.mpc_prediction_horizon,
+            control_horizon: self.config.mpc_control_horizon,
+            computational_time_ms: 0.0,
+        };
+
+        (output, filtered, constraint_softening)
     }
 
     fn compute_mpc_strategy(

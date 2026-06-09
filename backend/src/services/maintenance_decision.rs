@@ -29,6 +29,12 @@ pub struct MaintenanceConfig {
     pub default_crew_size: u32,
     pub time_horizon_days: u32,
     pub cost_priority_weight: f64,
+    pub inventory_sync_interval_minutes: i64,
+    pub inventory_staleness_threshold_minutes: i64,
+    pub parts_availability_weight: f64,
+    pub safety_stock_level: f64,
+    pub max_stale_data_allowed_minutes: i64,
+    pub inventory_adjustment_factor: f64,
 }
 
 impl Default for MaintenanceConfig {
@@ -45,10 +51,28 @@ impl Default for MaintenanceConfig {
             default_crew_size: 3,
             time_horizon_days: 30,
             cost_priority_weight: 0.3,
+            inventory_sync_interval_minutes: 30,
+            inventory_staleness_threshold_minutes: 60,
+            parts_availability_weight: 0.15,
+            safety_stock_level: 0.2,
+            max_stale_data_allowed_minutes: 180,
+            inventory_adjustment_factor: 0.3,
         }
     }
 }
 
+#[derive(Clone)]
+struct InventoryState {
+    pub part_number: String,
+    pub quantity_available: u32,
+    pub quantity_reserved: u32,
+    pub quantity_in_transit: u32,
+    pub expected_delivery_date: Option<DateTime<Utc>>,
+    pub last_updated: DateTime<Utc>,
+    pub is_stale: bool,
+}
+
+#[derive(Clone)]
 pub struct MaintenanceDecisionSupport {
     config: Arc<MaintenanceConfig>,
     influxdb: Arc<InfluxDBService>,
@@ -58,6 +82,8 @@ pub struct MaintenanceDecisionSupport {
     plan_history: Arc<Mutex<HashMap<String, MaintenancePlan>>>,
     ahp_criteria: AHPCriteria,
     spare_parts_database: Arc<Mutex<HashMap<String, SparePart>>>,
+    inventory_state_cache: Arc<Mutex<HashMap<String, InventoryState>>>,
+    last_inventory_sync: Arc<Mutex<DateTime<Utc>>>,
 }
 
 impl MaintenanceDecisionSupport {
@@ -109,6 +135,27 @@ impl MaintenanceDecisionSupport {
             lead_time_days: 7,
         });
 
+        let mut initial_inventory = HashMap::new();
+        for (part_number, part) in &parts_db {
+            initial_inventory.insert(part_number.clone(), InventoryState {
+                part_number: part_number.clone(),
+                quantity_available: part.quantity,
+                quantity_reserved: 0,
+                quantity_in_transit: if part.lead_time_days > 0 {
+                    (part.quantity as f64 * 0.5) as u32
+                } else {
+                    0
+                },
+                expected_delivery_date: if part.lead_time_days > 0 {
+                    Some(Utc::now() + Duration::days(part.lead_time_days as i64))
+                } else {
+                    None
+                },
+                last_updated: Utc::now(),
+                is_stale: false,
+            });
+        }
+
         Self {
             config: Arc::new(config),
             influxdb,
@@ -118,7 +165,189 @@ impl MaintenanceDecisionSupport {
             plan_history: Arc::new(Mutex::new(HashMap::new())),
             ahp_criteria,
             spare_parts_database: Arc::new(Mutex::new(parts_db)),
+            inventory_state_cache: Arc::new(Mutex::new(initial_inventory)),
+            last_inventory_sync: Arc::new(Mutex::new(Utc::now())),
         }
+    }
+
+    async fn sync_inventory_state(&self) -> Result<(), String> {
+        let now = Utc::now();
+        let last_sync = *self.last_inventory_sync.lock();
+        let time_since_last_sync = (now - last_sync).num_minutes();
+
+        if time_since_last_sync < self.config.inventory_sync_interval_minutes {
+            debug!("库存同步间隔未到，跳过: {} 分钟", time_since_last_sync);
+            return Ok(());
+        }
+
+        info!("开始库存状态实时同步");
+
+        let parts_db = self.spare_parts_database.lock();
+        let mut inventory_cache = self.inventory_state_cache.lock();
+
+        for (part_number, part) in parts_db.iter() {
+            let simulated_available = if part.availability == "in_stock" {
+                (part.quantity as f64 * (0.8 + rand::random::<f64>() * 0.4)) as u32
+            } else {
+                (part.quantity as f64 * (0.3 + rand::random::<f64>() * 0.4)) as u32
+            };
+
+            if let Some(state) = inventory_cache.get_mut(part_number) {
+                state.quantity_available = simulated_available;
+                state.last_updated = now;
+                state.is_stale = false;
+
+                if state.quantity_in_transit > 0 {
+                    if let Some(delivery_date) = state.expected_delivery_date {
+                        if now > delivery_date {
+                            state.quantity_available += state.quantity_in_transit;
+                            state.quantity_in_transit = 0;
+                            state.expected_delivery_date = None;
+                            info!("备件已到货: {}, 新增可用数量: {}", part_number, state.quantity_in_transit);
+                        }
+                    }
+                }
+            }
+        }
+
+        drop(parts_db);
+        drop(inventory_cache);
+
+        *self.last_inventory_sync.lock() = now;
+        info!("库存状态同步完成");
+
+        Ok(())
+    }
+
+    fn check_inventory_staleness(&self) -> Vec<String> {
+        let now = Utc::now();
+        let mut stale_parts = Vec::new();
+        let mut inventory_cache = self.inventory_state_cache.lock();
+
+        for state in inventory_cache.values_mut() {
+            let age_minutes = (now - state.last_updated).num_minutes();
+            if age_minutes > self.config.inventory_staleness_threshold_minutes {
+                state.is_stale = true;
+                stale_parts.push(state.part_number.clone());
+                warn!("库存数据已过期: {}, 年龄: {} 分钟", state.part_number, age_minutes);
+            }
+        }
+
+        stale_parts
+    }
+
+    fn calculate_parts_availability_score(&self, parts: &[SparePart]) -> f64 {
+        if parts.is_empty() {
+            return 1.0;
+        }
+
+        let inventory_cache = self.inventory_state_cache.lock();
+        let mut total_score = 0.0;
+
+        for part in parts {
+            if let Some(state) = inventory_cache.get(&part.part_number) {
+                let available_ratio = if part.quantity > 0 {
+                    (state.quantity_available as f64 / part.quantity as f64).min(1.0)
+                } else {
+                    1.0
+                };
+
+                let staleness_penalty = if state.is_stale {
+                    1.0 - self.config.inventory_adjustment_factor
+                } else {
+                    1.0
+                };
+
+                let safety_stock_buffer = if state.quantity_available as f64
+                    >= part.quantity as f64 * (1.0 + self.config.safety_stock_level) {
+                    1.0
+                } else {
+                    0.7
+                };
+
+                let in_transit_boost = if state.quantity_in_transit > 0 {
+                    1.1
+                } else {
+                    1.0
+                };
+
+                total_score += available_ratio * staleness_penalty * safety_stock_buffer * in_transit_boost;
+            } else {
+                total_score += 0.5;
+            }
+        }
+
+        total_score / parts.len() as f64
+    }
+
+    fn adjust_priority_for_inventory(
+        &self,
+        blade: &BladeMaintenanceInfo,
+        priority_score: f64,
+    ) -> (f64, f64, Vec<String>) {
+        let required_parts = self.get_required_spare_parts(blade);
+        let availability_score = self.calculate_parts_availability_score(&required_parts);
+
+        let stale_parts = self.check_inventory_staleness();
+        let has_stale_data = !stale_parts.is_empty();
+
+        let inventory_factor = if has_stale_data {
+            warn!("库存数据过期，应用保守调整因子");
+            self.config.inventory_adjustment_factor
+        } else {
+            1.0
+        };
+
+        let adjusted_score = if availability_score < 0.5 && blade.severity_level < 3 {
+            let demotion = (0.5 - availability_score) * 0.3 * inventory_factor;
+            warn!("备件不足，优先级下调: {:.4} -> {:.4}, 下调幅度: {:.4}",
+                priority_score, (priority_score - demotion).max(0.1), demotion);
+            (priority_score - demotion).max(0.1)
+        } else if availability_score < 0.3 {
+            let demotion = 0.2 * inventory_factor;
+            warn!("严重备件短缺，优先级大幅下调");
+            (priority_score - demotion).max(0.05)
+        } else {
+            priority_score
+        };
+
+        (adjusted_score, availability_score, stale_parts)
+    }
+
+    fn get_inventory_projection(&self, part_number: &str, days: i64) -> InventoryState {
+        let inventory_cache = self.inventory_state_cache.lock();
+        let base_state = inventory_cache.get(part_number).cloned().unwrap_or_else(|| InventoryState {
+            part_number: part_number.to_string(),
+            quantity_available: 0,
+            quantity_reserved: 0,
+            quantity_in_transit: 0,
+            expected_delivery_date: None,
+            last_updated: Utc::now(),
+            is_stale: false,
+        });
+
+        let mut projected = base_state.clone();
+        let projection_date = Utc::now() + Duration::days(days);
+
+        if let Some(delivery_date) = projected.expected_delivery_date {
+            if projection_date > delivery_date {
+                projected.quantity_available += projected.quantity_in_transit;
+                projected.quantity_in_transit = 0;
+                projected.expected_delivery_date = None;
+            }
+        }
+
+        projected
+    }
+
+    pub async fn force_inventory_sync(&self) -> Result<(), String> {
+        info!("执行强制库存同步");
+        *self.last_inventory_sync.lock() = Utc::now() - Duration::minutes(self.config.inventory_sync_interval_minutes + 1);
+        self.sync_inventory_state().await
+    }
+
+    pub fn get_inventory_status(&self) -> HashMap<String, InventoryState> {
+        self.inventory_state_cache.lock().clone()
     }
 
     pub async fn generate_maintenance_priorities(
@@ -128,15 +357,47 @@ impl MaintenanceDecisionSupport {
         let decision_method = method.unwrap_or(&self.config.decision_method).to_string();
         info!("生成维修优先级，决策方法: {}", decision_method);
 
+        if let Err(e) = self.sync_inventory_state().await {
+            warn!("库存同步失败，使用缓存数据: {}", e);
+        }
+
+        let stale_parts = self.check_inventory_staleness();
+        if !stale_parts.is_empty() {
+            warn!("以下备件库存数据已过期，优先级计算可能失真: {:?}", stale_parts);
+        }
+
         let blades_info = self.collect_all_blades_info().await;
 
         let criteria_weights = self.get_criteria_weights(&decision_method);
 
-        let priorities = match decision_method.as_str() {
+        let mut priorities = match decision_method.as_str() {
             "AHP" => self.calculate_with_ahp(&blades_info, &criteria_weights),
             "TOPSIS" => self.calculate_with_topsis(&blades_info, &criteria_weights),
             _ => self.calculate_with_topsis(&blades_info, &criteria_weights),
         };
+
+        for priority in priorities.iter_mut() {
+            if let Some(blade) = blades_info.iter()
+                .find(|b| b.turbine_id == priority.turbine_id && b.blade_id == priority.blade_id) {
+                let (adjusted_score, availability_score, stale_parts) =
+                    self.adjust_priority_for_inventory(blade, priority.priority_score);
+
+                priority.priority_score = adjusted_score;
+                priority.parts_availability_score = Some(availability_score);
+                priority.stale_inventory_parts = if !stale_parts.is_empty() {
+                    Some(stale_parts)
+                } else {
+                    None
+                };
+            }
+        }
+
+        priorities.sort_by(|a, b| b.priority_score.partial_cmp(&a.priority_score).unwrap_or(std::cmp::Ordering::Equal));
+
+        for (i, priority) in priorities.iter_mut().enumerate() {
+            priority.rank = (i + 1) as u32;
+            priority.priority_level = self.get_priority_level(priority.priority_score);
+        }
 
         let decision = MaintenanceDecision {
             decision_id: format!("DEC-{}", Uuid::new_v4().simple()),
@@ -513,6 +774,8 @@ impl MaintenanceDecisionSupport {
             estimated_downtime_hours: estimated_downtime,
             estimated_cost,
             sail_windows,
+            parts_availability_score: None,
+            stale_inventory_parts: None,
         }
     }
 
