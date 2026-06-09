@@ -44,19 +44,20 @@ pub struct MaintenancePlanQuery {
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        get_fatigue_life,
+        predict_fatigue_life,
         get_fatigue_history,
-        get_fatigue_thresholds,
         get_high_fatigue_sections,
+        assess_lightning_damage,
+        get_lightning_history,
         ingest_lightning_strike,
-        ingest_lightning_data,
-        ingest_load_reduction_telemetry,
-        get_lightning_assessments,
-        get_lightning_attachment_points,
         simulate_load_reduction,
         get_load_comparison,
-        get_maintenance_priorities,
-        get_maintenance_plan,
+        get_mpc_state,
+        generate_maintenance_priorities,
+        generate_maintenance_plan,
+        get_inventory_status,
+        sync_inventory_state,
+        force_inventory_sync,
     ),
     components(
         schemas(
@@ -72,9 +73,6 @@ pub struct MaintenancePlanQuery {
             MaintenanceDecision,
             MaintenancePlan,
             LightningStrikeQuery,
-            IngestLightningRequest,
-            IngestLightningStrike,
-            IngestAEMutationSignal,
         )
     ),
     tags(
@@ -88,36 +86,23 @@ pub struct AdvancedFeaturesApiDoc;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v2/fatigue/:turbine_id/:blade_id/:section", get(get_fatigue_life))
-        .route("/api/v2/fatigue/history/:turbine_id/:blade_id/:section", get(get_fatigue_history))
-        .route("/api/v2/fatigue/thresholds", get(get_fatigue_thresholds))
-        .route("/api/v2/fatigue/high/:turbine_id/:blade_id", get(get_high_fatigue_sections))
-        .route("/api/v2/lightning/strike", post(ingest_lightning_strike))
-        .route("/api/v2/lightning/ingest", post(ingest_lightning_data))
-        .route("/api/v2/lightning/assessments", get(get_lightning_assessments))
-        .route("/api/v2/lightning/attachment/:turbine_id/:strike_id", get(get_lightning_attachment_points))
-        .route("/api/v2/load-reduction/simulate/:turbine_id/:blade_id", get(simulate_load_reduction))
-        .route("/api/v2/load-reduction/comparison/:turbine_id/:blade_id/:section", get(get_load_comparison))
-        .route("/api/v2/load-reduction/telemetry", post(ingest_load_reduction_telemetry))
-        .route("/api/v2/maintenance/priorities", get(get_maintenance_priorities))
-        .route("/api/v2/maintenance/plan", get(get_maintenance_plan))
+        .route("/api/advanced/fatigue/predict/:turbine_id/:blade_id/:section", get(predict_fatigue_life))
+        .route("/api/advanced/fatigue/history/:turbine_id/:blade_id/:section", get(get_fatigue_history))
+        .route("/api/advanced/fatigue/high-fatigue-sections/:turbine_id/:blade_id", get(get_high_fatigue_sections))
+        .route("/api/advanced/lightning/assess/:turbine_id/:blade_id", get(assess_lightning_damage))
+        .route("/api/advanced/lightning/history/:turbine_id/:blade_id", get(get_lightning_history))
+        .route("/api/advanced/lightning/ingest/:turbine_id/:blade_id", post(ingest_lightning_strike))
+        .route("/api/advanced/load-reduction/simulate/:turbine_id/:blade_id", get(simulate_load_reduction))
+        .route("/api/advanced/load-reduction/comparison/:turbine_id/:blade_id/:section", get(get_load_comparison))
+        .route("/api/advanced/load-reduction/mpc-state/:turbine_id/:blade_id", get(get_mpc_state))
+        .route("/api/advanced/maintenance/priorities", get(generate_maintenance_priorities))
+        .route("/api/advanced/maintenance/plan", get(generate_maintenance_plan))
+        .route("/api/advanced/maintenance/inventory", get(get_inventory_status))
+        .route("/api/advanced/maintenance/inventory/sync", post(sync_inventory_state))
+        .route("/api/advanced/maintenance/inventory/force-sync", post(force_inventory_sync))
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v2/fatigue/{turbine_id}/{blade_id}/{section}",
-    params(
-        ("turbine_id" = String, Path, description = "风机编号"),
-        ("blade_id" = String, Path, description = "叶片编号"),
-        ("section" = String, Path, description = "截面位置 root/mid/tip"),
-    ),
-    responses(
-        (status = 200, description = "疲劳寿命预测成功", body = FatigueLifePrediction),
-        (status = 404, description = "未找到数据"),
-    ),
-    tag = "fatigue"
-)]
-pub async fn get_fatigue_life(
+pub async fn predict_fatigue_life(
     State(state): State<AppState>,
     Path((turbine_id, blade_id, section)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
@@ -137,26 +122,17 @@ pub async fn get_fatigue_life(
     }
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v2/fatigue/history/{turbine_id}/{blade_id}/{section}",
-    params(
-        ("turbine_id" = String, Path, description = "风机编号"),
-        ("blade_id" = String, Path, description = "叶片编号"),
-        ("section" = String, Path, description = "截面位置 root/mid/tip"),
-    ),
-    responses(
-        (status = 200, description = "疲劳历史查询成功", body = FatigueLifeHistory),
-        (status = 404, description = "未找到数据"),
-    ),
-    tag = "fatigue"
-)]
 pub async fn get_fatigue_history(
     State(state): State<AppState>,
     Path((turbine_id, blade_id, section)): Path<(String, String, String)>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    let hours = params.get("hours")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(168);
+    
     let result = state.fatigue_predictor.as_ref()
-        .get_fatigue_history(&turbine_id, &blade_id, &section)
+        .get_fatigue_history(&turbine_id, &blade_id, &section, hours)
         .await;
 
     match result {
@@ -171,36 +147,6 @@ pub async fn get_fatigue_history(
     }
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v2/fatigue/thresholds",
-    responses(
-        (status = 200, description = "疲劳阈值获取成功", body = FatigueThreshold),
-    ),
-    tag = "fatigue"
-)]
-pub async fn get_fatigue_thresholds(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
-    let thresholds = state.fatigue_predictor.as_ref().get_thresholds();
-    (
-        StatusCode::OK,
-        Json(ApiResponse::success_with_data(thresholds)),
-    )
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/v2/fatigue/high/{turbine_id}/{blade_id}",
-    params(
-        ("turbine_id" = String, Path, description = "风机编号"),
-        ("blade_id" = String, Path, description = "叶片编号"),
-    ),
-    responses(
-        (status = 200, description = "高疲劳截面获取成功", body = [FatigueLifePrediction]),
-    ),
-    tag = "fatigue"
-)]
 pub async fn get_high_fatigue_sections(
     State(state): State<AppState>,
     Path((turbine_id, blade_id)): Path<(String, String)>,
@@ -213,18 +159,51 @@ pub async fn get_high_fatigue_sections(
     )
 }
 
-#[utoipa::path(
-    post,
-    path = "/api/v2/lightning/strike",
-    request_body = LightningStrikeQuery,
-    responses(
-        (status = 200, description = "雷击评估完成", body = LightningDamageAssessment),
-        (status = 202, description = "雷击已接收，无需评估"),
-    ),
-    tag = "lightning"
-)]
+pub async fn assess_lightning_damage(
+    State(state): State<AppState>,
+    Path((turbine_id, blade_id)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let strike_id = params.get("strike_id").map(|s| s.as_str());
+    
+    let result = state.lightning_assessor.as_ref()
+        .assess_lightning_damage_by_id(&turbine_id, &blade_id, strike_id)
+        .await;
+
+    match result {
+        Some(assessment) => (
+            StatusCode::OK,
+            Json(ApiResponse::success_with_data(assessment)),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::<LightningDamageAssessment>::error("无法评估雷击损伤")),
+        ),
+    }
+}
+
+pub async fn get_lightning_history(
+    State(state): State<AppState>,
+    Path((turbine_id, blade_id)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let hours = params.get("hours")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(720);
+    
+    let result = state.lightning_assessor.as_ref()
+        .get_lightning_history(&turbine_id, &blade_id, hours)
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(ApiResponse::success_with_data(result)),
+    )
+}
+
 pub async fn ingest_lightning_strike(
     State(state): State<AppState>,
+    Path((turbine_id, blade_id)): Path<(String, String)>,
     Json(query): Json<LightningStrikeQuery>,
 ) -> impl IntoResponse {
     let strike = LightningStrike {
@@ -256,77 +235,11 @@ pub async fn ingest_lightning_strike(
     }
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v2/lightning/assessments",
-    params(
-        ("turbine_id" = Option<String>, Query, description = "风机编号（可选）"),
-        ("limit" = Option<usize>, Query, description = "返回数量限制，默认20"),
-    ),
-    responses(
-        (status = 200, description = "雷击评估历史获取成功", body = [LightningDamageAssessment]),
-    ),
-    tag = "lightning"
-)]
-pub async fn get_lightning_assessments(
-    State(state): State<AppState>,
-    Query(params): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    let turbine_id = params.get("turbine_id").map(|s| s.as_str());
-    let limit = params.get("limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(20);
-
-    let assessments = state.lightning_assessor.as_ref()
-        .get_recent_assessments(turbine_id, limit);
-    (
-        StatusCode::OK,
-        Json(ApiResponse::success_with_data(assessments)),
-    )
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/v2/lightning/attachment/{turbine_id}/{strike_id}",
-    params(
-        ("turbine_id" = String, Path, description = "风机编号"),
-        ("strike_id" = String, Path, description = "雷击事件ID"),
-    ),
-    responses(
-        (status = 200, description = "雷击附着点获取成功", body = [LightningAttachmentPoint]),
-    ),
-    tag = "lightning"
-)]
-pub async fn get_lightning_attachment_points(
-    State(state): State<AppState>,
-    Path((turbine_id, strike_id)): Path<(String, String)>,
-) -> impl IntoResponse {
-    let points = state.lightning_assessor.as_ref()
-        .get_attachment_points(&turbine_id, &strike_id);
-    (
-        StatusCode::OK,
-        Json(ApiResponse::success_with_data(points)),
-    )
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/v2/load-reduction/simulate/{turbine_id}/{blade_id}",
-    params(
-        ("turbine_id" = String, Path, description = "风机编号"),
-        ("blade_id" = String, Path, description = "叶片编号"),
-    ),
-    responses(
-        (status = 200, description = "降载仿真完成", body = LoadReductionSimulation),
-        (status = 404, description = "仿真失败"),
-    ),
-    tag = "load_reduction"
-)]
 pub async fn simulate_load_reduction(
     State(state): State<AppState>,
     Path((turbine_id, blade_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let result = state.load_reduction_controller.as_ref()
+    let result = state.load_mitigation_simulator.as_ref()
         .simulate_load_reduction(&turbine_id, &blade_id)
         .await;
 
@@ -342,25 +255,11 @@ pub async fn simulate_load_reduction(
     }
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v2/load-reduction/comparison/{turbine_id}/{blade_id}/{section}",
-    params(
-        ("turbine_id" = String, Path, description = "风机编号"),
-        ("blade_id" = String, Path, description = "叶片编号"),
-        ("section" = String, Path, description = "截面位置 root/mid/tip"),
-    ),
-    responses(
-        (status = 200, description = "载荷对比获取成功", body = LoadComparison),
-        (status = 404, description = "无足够数据"),
-    ),
-    tag = "load_reduction"
-)]
 pub async fn get_load_comparison(
     State(state): State<AppState>,
     Path((turbine_id, blade_id, section)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
-    let result = state.load_reduction_controller.as_ref()
+    let result = state.load_mitigation_simulator.as_ref()
         .get_load_comparison(&turbine_id, &blade_id, &section)
         .await;
 
@@ -376,23 +275,48 @@ pub async fn get_load_comparison(
     }
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v2/maintenance/priorities",
-    params(
-        ("method" = Option<String>, Query, description = "决策方法 TOPSIS/AHP，默认TOPSIS"),
-    ),
-    responses(
-        (status = 200, description = "维修优先级生成成功", body = MaintenanceDecision),
-    ),
-    tag = "maintenance"
-)]
-pub async fn get_maintenance_priorities(
+pub async fn get_mpc_state(
+    State(state): State<AppState>,
+    Path((turbine_id, blade_id)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    use crate::services::load_mitigation_simulator::types::MPCWorkerMessage;
+    use tokio::sync::oneshot;
+    
+    let key = params.get("key").map(|s| s.clone()).unwrap_or_else(|| format!("{}:{}", turbine_id, blade_id));
+    
+    let (tx, rx) = oneshot::channel();
+    let msg = MPCWorkerMessage::GetState { key: key.clone(), respond_to: tx };
+    
+    if let Err(e) = state.pipeline.mpc_worker_sender.send(msg).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<String>::error(&format!("发送MPC状态请求失败: {}", e))),
+        );
+    }
+    
+    match rx.await {
+        Ok(Some(state_data)) => (
+            StatusCode::OK,
+            Json(ApiResponse::success_with_data(state_data)),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::<String>::error(&format!("未找到键为 {} 的MPC状态", key))),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<String>::error(&format!("接收MPC状态失败: {}", e))),
+        ),
+    }
+}
+
+pub async fn generate_maintenance_priorities(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let method = params.get("method").map(|s| s.as_str());
-    let decision = state.maintenance_decision.as_ref()
+    let decision = state.repair_decision_maker.as_ref()
         .generate_maintenance_priorities(method)
         .await;
 
@@ -402,26 +326,14 @@ pub async fn get_maintenance_priorities(
     )
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v2/maintenance/plan",
-    params(
-        ("time_horizon_days" = Option<u32>, Query, description = "计划时间范围（天），默认30"),
-    ),
-    responses(
-        (status = 200, description = "维修计划生成成功", body = MaintenancePlan),
-        (status = 404, description = "无需要维修的叶片"),
-    ),
-    tag = "maintenance"
-)]
-pub async fn get_maintenance_plan(
+pub async fn generate_maintenance_plan(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let time_horizon = params.get("time_horizon_days")
         .and_then(|s| s.parse::<u32>().ok());
 
-    let result = state.maintenance_decision.as_ref()
+    let result = state.repair_decision_maker.as_ref()
         .generate_maintenance_plan(time_horizon)
         .await;
 
@@ -433,6 +345,56 @@ pub async fn get_maintenance_plan(
         None => (
             StatusCode::NOT_FOUND,
             Json(ApiResponse::<MaintenancePlan>::error("无需要维修的叶片")),
+        ),
+    }
+}
+
+pub async fn get_inventory_status(
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let status = state.repair_decision_maker.as_ref()
+        .get_inventory_status();
+
+    (
+        StatusCode::OK,
+        Json(ApiResponse::success_with_data(status)),
+    )
+}
+
+pub async fn sync_inventory_state(
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let result = state.repair_decision_maker.as_ref()
+        .sync_inventory_state()
+        .await;
+
+    match result {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(ApiResponse::<String>::success("库存同步成功")),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<String>::error(&format!("库存同步失败: {}", e))),
+        ),
+    }
+}
+
+pub async fn force_inventory_sync(
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let result = state.repair_decision_maker.as_ref()
+        .force_inventory_sync()
+        .await;
+
+    match result {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(ApiResponse::<String>::success("强制库存同步成功")),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<String>::error(&format!("强制库存同步失败: {}", e))),
         ),
     }
 }
@@ -474,16 +436,6 @@ pub struct IngestAEMutationSignal {
     pub is_lightning_induced: bool,
 }
 
-#[utoipa::path(
-    post,
-    path = "/api/v2/lightning/ingest",
-    request_body = IngestLightningRequest,
-    responses(
-        (status = 200, description = "雷击数据接收成功"),
-        (status = 500, description = "数据写入失败"),
-    ),
-    tag = "lightning"
-)]
 pub async fn ingest_lightning_data(
     State(state): State<AppState>,
     Json(request): Json<IngestLightningRequest>,
@@ -505,82 +457,23 @@ pub async fn ingest_lightning_data(
             .unwrap_or_else(|_| Utc::now()),
     };
 
-    let influx_strike = crate::models::lightning::LightningStrikeRecord {
-        strike_id: request.strike.strike_id.clone(),
-        timestamp: DateTime::parse_from_rfc3339(&request.strike.timestamp)
-            .map(|t| t.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
-        latitude: request.strike.latitude,
-        longitude: request.strike.longitude,
-        current_amplitude: request.strike.current_amplitude,
-        peak_current: request.strike.peak_current,
-        rise_time: request.strike.rise_time,
-        duration: request.strike.duration,
-        energy: request.strike.energy,
-        distance_to_turbine: request.strike.distance_to_turbine,
-        bearing: request.strike.bearing,
-        detection_system: request.strike.detection_system,
-        lightning_type: request.strike.lightning_type,
-    };
-
-    let ae_signals: Vec<crate::models::lightning::AEMutationRecord> = request.ae_mutation_signals
-        .iter()
-        .map(|s| crate::models::lightning::AEMutationRecord {
-            turbine_id: s.turbine_id.clone(),
-            blade_id: s.blade_id.clone(),
-            sensor_id: s.sensor_id.clone(),
-            timestamp: DateTime::parse_from_rfc3339(&s.timestamp)
-                .map(|t| t.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now()),
-            amplitude: s.amplitude,
-            duration: s.duration,
-            frequency_peak: s.frequency_peak,
-            energy: s.energy,
-            mutation_factor: s.mutation_factor,
-            is_lightning_induced: s.is_lightning_induced,
-        })
-        .collect();
-
     let assessment = state.lightning_assessor.as_ref()
         .ingest_lightning_strike(strike)
         .await;
 
-    let write_result = state.influxdb.as_ref()
-        .write_lightning_strike(&influx_strike)
-        .await
-        .and_then(|_| state.influxdb.as_ref().write_ae_mutation_signals(&ae_signals).await);
-
-    match write_result {
-        Ok(_) => {
-            if let Some(assess) = assessment {
-                (
-                    StatusCode::OK,
-                    Json(ApiResponse::success_with_data(assess)),
-                )
-            } else {
-                (
-                    StatusCode::OK,
-                    Json(ApiResponse::<String>::success("雷击数据已保存")),
-                )
-            }
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiResponse::<String>::error(&format!("数据写入失败: {}", e))),
-        ),
+    if let Some(assess) = assessment {
+        (
+            StatusCode::OK,
+            Json(ApiResponse::success_with_data(assess)),
+        )
+    } else {
+        (
+            StatusCode::OK,
+            Json(ApiResponse::<String>::success("雷击数据已保存")),
+        )
     }
 }
 
-#[utoipa::path(
-    post,
-    path = "/api/v2/load-reduction/telemetry",
-    request_body = LoadReductionTelemetry,
-    responses(
-        (status = 200, description = "主动降载遥测数据接收成功"),
-        (status = 500, description = "数据写入失败"),
-    ),
-    tag = "load_reduction"
-)]
 pub async fn ingest_load_reduction_telemetry(
     State(state): State<AppState>,
     Json(telemetry): Json<LoadReductionTelemetry>,

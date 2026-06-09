@@ -31,6 +31,22 @@ use services::{
     damage_classifier::{DamageClassifier, RandomForestConfig, start_damage_classifier},
     strain_interpolator::{StrainInterpolator, InterpolationConfig, InterpolatedStrainField, start_strain_interpolator},
     alarm_pusher::{AlarmPusher, AlarmConfig, AlarmMessage, start_alarm_pusher},
+    fatigue_predictor::{
+        FatiguePredictor, FatigueConfig, FatigueTaskMessage,
+        create_fatigue_task_channel, start_fatigue_predictor_task,
+    },
+    lightning_assessor_new::{
+        LightningAssessor, LightningConfig, LightningEventMessage,
+        create_lightning_channel, start_lightning_event_processor,
+    },
+    load_mitigation_simulator::{
+        LoadMitigationSimulator, LoadReductionConfig, MPCWorkerMessage,
+        create_mpc_channel, start_mpc_worker, MPCWorker,
+    },
+    repair_decision_maker::{
+        RepairDecisionMaker, MaintenanceConfig, InventorySyncMessage, InventorySyncService,
+        create_inventory_channel, start_inventory_sync_service,
+    },
 };
 use crate::models::damage::DamageFeatures;
 use crate::models::alarm::Alarm;
@@ -80,6 +96,10 @@ pub struct PipelineChannels {
     pub field_sender: mpsc::Sender<InterpolatedStrainField>,
     pub alarm_sender: mpsc::Sender<Alarm>,
     pub alarm_message_sender: mpsc::Sender<AlarmMessage>,
+    pub fatigue_task_sender: mpsc::Sender<FatigueTaskMessage>,
+    pub lightning_event_sender: mpsc::Sender<LightningEventMessage>,
+    pub mpc_worker_sender: mpsc::Sender<MPCWorkerMessage>,
+    pub inventory_sync_sender: mpsc::Sender<InventorySyncMessage>,
 }
 
 #[derive(Clone)]
@@ -94,6 +114,14 @@ pub struct AppState {
     pub interpolation_config: Arc<InterpolationConfig>,
     pub alarm_config: Arc<AlarmConfig>,
     pub prometheus_handle: Arc<PrometheusHandle>,
+    pub fatigue_predictor: Arc<FatiguePredictor>,
+    pub lightning_assessor: Arc<LightningAssessor>,
+    pub load_mitigation_simulator: Arc<LoadMitigationSimulator>,
+    pub repair_decision_maker: Arc<RepairDecisionMaker>,
+    pub fatigue_config: Arc<FatigueConfig>,
+    pub lightning_config: Arc<LightningConfig>,
+    pub load_reduction_config: Arc<LoadReductionConfig>,
+    pub maintenance_config: Arc<MaintenanceConfig>,
 }
 
 #[derive(Clone)]
@@ -194,6 +222,10 @@ fn load_config() -> Result<(
     Arc<RandomForestConfig>,
     Arc<InterpolationConfig>,
     Arc<AlarmConfig>,
+    Arc<FatigueConfig>,
+    Arc<LightningConfig>,
+    Arc<LoadReductionConfig>,
+    Arc<MaintenanceConfig>,
 ), Box<dyn std::error::Error>> {
     let config_path = std::env::var("CONFIG_PATH")
         .unwrap_or_else(|_| "config/model_config.toml".to_string());
@@ -308,6 +340,54 @@ fn load_config() -> Result<(
         }
     };
 
+    let fatigue_config = if config_content.is_empty() {
+        Arc::new(FatigueConfig::default())
+    } else {
+        match FatigueConfig::from_toml_str(&config_content) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(e) => {
+                warn!("解析疲劳配置失败，使用默认配置: {}", e);
+                Arc::new(FatigueConfig::default())
+            }
+        }
+    };
+
+    let lightning_config = if config_content.is_empty() {
+        Arc::new(LightningConfig::default())
+    } else {
+        match LightningConfig::from_toml_str(&config_content) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(e) => {
+                warn!("解析雷击配置失败，使用默认配置: {}", e);
+                Arc::new(LightningConfig::default())
+            }
+        }
+    };
+
+    let load_reduction_config = if config_content.is_empty() {
+        Arc::new(LoadReductionConfig::default())
+    } else {
+        match LoadReductionConfig::from_toml_str(&config_content) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(e) => {
+                warn!("解析降载配置失败，使用默认配置: {}", e);
+                Arc::new(LoadReductionConfig::default())
+            }
+        }
+    };
+
+    let maintenance_config = if config_content.is_empty() {
+        Arc::new(MaintenanceConfig::default())
+    } else {
+        match MaintenanceConfig::from_toml_str(&config_content) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(e) => {
+                warn!("解析维修配置失败，使用默认配置: {}", e);
+                Arc::new(MaintenanceConfig::default())
+            }
+        }
+    };
+
     info!(
         n_trees = rf_config.n_trees,
         max_depth = rf_config.max_depth,
@@ -316,7 +396,7 @@ fn load_config() -> Result<(
         "配置加载完成"
     );
 
-    Ok((rf_config, interpolation_config, alarm_config))
+    Ok((rf_config, interpolation_config, alarm_config, fatigue_config, lightning_config, load_reduction_config, maintenance_config))
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -350,7 +430,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let span = span!(Level::INFO, "system_init");
     let _enter = span.enter();
 
-    let (rf_config, interpolation_config, alarm_config) = load_config()?;
+    let (rf_config, interpolation_config, alarm_config, fatigue_config, lightning_config, load_reduction_config, maintenance_config) = load_config()?;
 
     let channel_size = std::env::var("CHANNEL_BUFFER_SIZE")
         .ok()
@@ -368,6 +448,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (alarm_sender, _alarm_receiver) = mpsc::channel::<Alarm>(100);
     let (alarm_message_sender, alarm_message_receiver) = mpsc::channel::<AlarmMessage>(channel_size / 2);
 
+    let (fatigue_task_sender, fatigue_task_receiver) = create_fatigue_task_channel(500);
+    let (lightning_event_sender, lightning_event_receiver) = create_lightning_channel(200);
+    let (mpc_worker_sender, mpc_worker_receiver) = create_mpc_channel(200);
+    let (inventory_sync_sender, inventory_sync_receiver) = create_inventory_channel(100);
+
     let channels = PipelineChannels {
         driver_sender: driver_sender.clone(),
         strain_sender: strain_sender.clone(),
@@ -377,6 +462,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         field_sender: field_sender.clone(),
         alarm_sender: alarm_sender.clone(),
         alarm_message_sender: alarm_message_sender.clone(),
+        fatigue_task_sender: fatigue_task_sender.clone(),
+        lightning_event_sender: lightning_event_sender.clone(),
+        mpc_worker_sender: mpc_worker_sender.clone(),
+        inventory_sync_sender: inventory_sync_sender.clone(),
     };
 
     let signal_processor = Arc::new(SignalProcessor::new());
@@ -413,6 +502,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         alarm_sender,
     ));
 
+    info!("初始化疲劳寿命预测模块 (独立服务)");
+    let damage_calculator = Arc::new(services::fatigue_predictor::DamageCalculator::new(
+        fatigue_config.as_ref().clone(),
+    ));
+    let fatigue_predictor = Arc::new(FatiguePredictor::new(
+        fatigue_config.as_ref().clone(),
+        influxdb_service.clone(),
+        damage_calculator,
+        fatigue_task_sender.clone(),
+    ));
+
+    info!("初始化雷击评估模块");
+    let lightning_assessor = Arc::new(LightningAssessor::new(
+        lightning_config.as_ref().clone(),
+        influxdb_service.clone(),
+        lightning_event_sender.clone(),
+    ));
+
+    info!("初始化降载控制仿真模块 (MPC独立Task)");
+    let mpc_worker = MPCWorker::new(
+        load_reduction_config.as_ref().clone(),
+        mpc_worker_receiver,
+        mpc_worker_sender.clone(),
+    );
+    let load_mitigation_simulator = Arc::new(LoadMitigationSimulator::new(
+        load_reduction_config.as_ref().clone(),
+        influxdb_service.clone(),
+        fatigue_predictor.clone(),
+        mpc_worker_sender.clone(),
+    ));
+
+    info!("初始化维修决策模块 (库存同步独立服务)");
+    let inventory_sync_service = Arc::new(InventorySyncService::new(
+        maintenance_config.as_ref().clone(),
+        inventory_sync_receiver,
+        inventory_sync_sender.clone(),
+    ));
+    let repair_decision_maker = Arc::new(RepairDecisionMaker::new(
+        maintenance_config.as_ref().clone(),
+        influxdb_service.clone(),
+        fatigue_predictor.clone(),
+        lightning_assessor.clone(),
+        inventory_sync_service.clone(),
+        inventory_sync_sender.clone(),
+    ));
+
     let state = AppState {
         influxdb: influxdb_service.clone(),
         diagnosis: diagnosis_service.clone(),
@@ -424,6 +559,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         interpolation_config: interpolation_config.clone(),
         alarm_config: alarm_config.clone(),
         prometheus_handle: prometheus_handle.clone(),
+        fatigue_predictor: fatigue_predictor.clone(),
+        lightning_assessor: lightning_assessor.clone(),
+        load_mitigation_simulator: load_mitigation_simulator.clone(),
+        repair_decision_maker: repair_decision_maker.clone(),
+        fatigue_config: fatigue_config.clone(),
+        lightning_config: lightning_config.clone(),
+        load_reduction_config: load_reduction_config.clone(),
+        maintenance_config: maintenance_config.clone(),
     };
 
     drop(_enter);
@@ -528,6 +671,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }.instrument(span).await
     });
 
+    info!("启动疲劳预测独立Task (累积损伤计算独立服务)");
+    let fatigue_task_config = fatigue_config.as_ref().clone();
+    let fatigue_task_damage_calculator = damage_calculator.clone();
+    let fatigue_task = FatiguePredictorTask::new(
+        fatigue_task_config,
+        fatigue_task_damage_calculator,
+        fatigue_task_receiver,
+    );
+    let (fatigue_shutdown_tx, fatigue_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let fatigue_predictor_handle = tokio::spawn(async move {
+        let span = span!(Level::INFO, "fatigue_predictor_task");
+        async move {
+            start_fatigue_predictor_task(
+                fatigue_task,
+                fatigue_shutdown_rx,
+            ).await;
+            info!("疲劳预测任务正常结束");
+        }.instrument(span).await
+    });
+
+    info!("启动雷击事件处理独立Task");
+    let lightning_task_config = lightning_config.as_ref().clone();
+    let lightning_assessor_clone = lightning_assessor.clone();
+    let lightning_processor = LightningEventProcessor::new(
+        lightning_task_config,
+        lightning_assessor_clone,
+        lightning_event_receiver,
+    );
+    let (lightning_shutdown_tx, lightning_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let lightning_processor_handle = tokio::spawn(async move {
+        let span = span!(Level::INFO, "lightning_event_processor");
+        async move {
+            start_lightning_event_processor(
+                lightning_processor,
+                lightning_shutdown_rx,
+            ).await;
+            info!("雷击事件处理任务正常结束");
+        }.instrument(span).await
+    });
+
+    info!("启动MPC计算独立Task (从主线程分离)");
+    let (mpc_shutdown_tx, mpc_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let mpc_worker_handle = tokio::spawn(async move {
+        let span = span!(Level::INFO, "mpc_worker");
+        async move {
+            start_mpc_worker(
+                mpc_worker,
+                mpc_shutdown_rx,
+            ).await;
+            info!("MPC计算任务正常结束");
+        }.instrument(span).await
+    });
+
+    info!("启动库存同步独立Task (维修决策独立服务)");
+    let inventory_service_clone = inventory_sync_service.clone();
+    let (inventory_shutdown_tx, inventory_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let inventory_sync_handle = tokio::spawn(async move {
+        let span = span!(Level::INFO, "inventory_sync_service");
+        async move {
+            start_inventory_sync_service(
+                inventory_service_clone,
+                inventory_shutdown_rx,
+            ).await;
+            info!("库存同步服务正常结束");
+        }.instrument(span).await
+    });
+
     let queue_monitor = tokio::spawn(async move {
         let driver_sender = driver_sender.clone();
         loop {
@@ -558,6 +768,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/statistics/health-ranking", get(routes::query::get_health_rankings))
         .route("/api/v1/alarms", get(routes::query::get_alarms))
         .route("/api/v1/alarms/:id/acknowledge", post(routes::alarm::acknowledge_alarm))
+        .route("/api/advanced/fatigue/predict/:turbine_id/:blade_id/:section", get(routes::advanced_features::predict_fatigue_life))
+        .route("/api/advanced/fatigue/history/:turbine_id/:blade_id/:section", get(routes::advanced_features::get_fatigue_history))
+        .route("/api/advanced/fatigue/high-fatigue-sections/:turbine_id/:blade_id", get(routes::advanced_features::get_high_fatigue_sections))
+        .route("/api/advanced/lightning/assess/:turbine_id/:blade_id", get(routes::advanced_features::assess_lightning_damage))
+        .route("/api/advanced/lightning/history/:turbine_id/:blade_id", get(routes::advanced_features::get_lightning_history))
+        .route("/api/advanced/lightning/ingest/:turbine_id/:blade_id", post(routes::advanced_features::ingest_lightning_strike))
+        .route("/api/advanced/load-reduction/simulate/:turbine_id/:blade_id", get(routes::advanced_features::simulate_load_reduction))
+        .route("/api/advanced/load-reduction/comparison/:turbine_id/:blade_id/:section", get(routes::advanced_features::get_load_comparison))
+        .route("/api/advanced/load-reduction/mpc-state/:turbine_id/:blade_id", get(routes::advanced_features::get_mpc_state))
+        .route("/api/advanced/maintenance/priorities", get(routes::advanced_features::generate_maintenance_priorities))
+        .route("/api/advanced/maintenance/plan", get(routes::advanced_features::generate_maintenance_plan))
+        .route("/api/advanced/maintenance/inventory", get(routes::advanced_features::get_inventory_status))
+        .route("/api/advanced/maintenance/inventory/sync", post(routes::advanced_features::sync_inventory_state))
+        .route("/api/advanced/maintenance/inventory/force-sync", post(routes::advanced_features::force_inventory_sync))
         .nest_service("/static", tower_http::services::ServeDir::new("../frontend"))
         .layer(cors)
         .layer(compression)
@@ -570,12 +794,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("==================================================");
     info!("HTTP服务器启动，监听地址: {}", addr);
     info!("模块架构: 以太网驱动 → 分类器/插值器 → 告警推送器");
+    info!("高级功能模块 (独立Tokio Task):");
+    info!("  · fatigue_predictor - 疲劳寿命预测 (累积损伤独立服务)");
+    info!("  · lightning_assessor - 雷击评估 (事件处理独立Task)");
+    info!("  · load_mitigation_simulator - 降载控制仿真 (MPC独立Task)");
+    info!("  · repair_decision_maker - 维修决策 (库存同步独立服务)");
     info!("通信方式: Tokio MPSC Channel");
     info!("配置文件: config/model_config.toml");
     info!("健康检查: http://{}/health", addr);
     info!("指标接口: http://{}/metrics", addr);
     info!("API文档: http://{}/swagger-ui", addr);
     info!("静态文件: http://{}/static/index.html", addr);
+    info!("高级功能API: http://{}/api/advanced/", addr);
     info!("==================================================");
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -598,6 +828,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = alarm_pusher_handle => info!("告警推送器任务结束"),
         _ = damage_forwarder_handle => info!("损伤转发器任务结束"),
         _ = queue_monitor => info!("队列监控任务结束"),
+        _ = fatigue_predictor_handle => info!("疲劳预测任务结束"),
+        _ = lightning_processor_handle => info!("雷击事件处理任务结束"),
+        _ = mpc_worker_handle => info!("MPC计算任务结束"),
+        _ = inventory_sync_handle => info!("库存同步服务结束"),
     }
 
     info!("系统正常关闭");
